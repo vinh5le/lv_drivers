@@ -1,2 +1,3 @@
 **/*.o
+cmake_install.cmake
 **/*.d

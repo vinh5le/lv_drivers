@@ -49,6 +49,7 @@ typedef bool (*lv_wayland_display_close_f_t)(lv_disp_t * disp);
  **********************/
 void lv_wayland_init(void);
 void lv_wayland_deinit(void);
+bool lv_wayland_get_output_size(lv_coord_t *hor_res, lv_coord_t *ver_res);
 lv_disp_t * lv_wayland_create_window(lv_coord_t hor_res, lv_coord_t ver_res, char *title,
                                      lv_wayland_display_close_f_t close_cb);
 void lv_wayland_close_window(lv_disp_t * disp);

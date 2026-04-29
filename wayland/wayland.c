@@ -20,9 +20,11 @@
 #include <errno.h>
 
 #include <sys/mman.h>
+#include <sys/syscall.h>
 
 #include <linux/input.h>
 #include <linux/input-event-codes.h>
+#include <linux/memfd.h>
 
 #include <wayland-client.h>
 #include <wayland-cursor.h>
@@ -156,6 +158,7 @@ struct application
     struct wl_subcompositor *subcompositor;
     struct wl_shm *shm;
     struct wl_seat *wl_seat;
+    struct wl_output *wl_output;
 
     struct wl_cursor_theme *cursor_theme;
     struct wl_surface *cursor_surface;
@@ -175,6 +178,8 @@ struct application
 #endif
 
     uint32_t format;
+    int32_t output_width;
+    int32_t output_height;
 
     struct xkb_context *xkb_context;
 
@@ -241,6 +246,7 @@ struct window
     bool closed;
     bool maximized;
     bool fullscreen;
+    bool configured;
 };
 
 /*********************************
@@ -1051,6 +1057,66 @@ static const struct wl_seat_listener seat_listener = {
     .capabilities = seat_handle_capabilities,
 };
 
+static void output_handle_geometry(void *data, struct wl_output *wl_output,
+                                   int32_t x, int32_t y,
+                                   int32_t physical_width, int32_t physical_height,
+                                   int32_t subpixel, const char *make,
+                                   const char *model, int32_t transform)
+{
+    LV_UNUSED(data);
+    LV_UNUSED(wl_output);
+    LV_UNUSED(x);
+    LV_UNUSED(y);
+    LV_UNUSED(physical_width);
+    LV_UNUSED(physical_height);
+    LV_UNUSED(subpixel);
+    LV_UNUSED(make);
+    LV_UNUSED(model);
+    LV_UNUSED(transform);
+}
+
+static void output_handle_mode(void *data, struct wl_output *wl_output,
+                               uint32_t flags, int32_t width, int32_t height,
+                               int32_t refresh)
+{
+    struct application *app = data;
+
+    LV_UNUSED(wl_output);
+    LV_UNUSED(refresh);
+
+    if (width <= 0 || height <= 0)
+    {
+        return;
+    }
+
+    if ((flags & WL_OUTPUT_MODE_CURRENT) || (flags & WL_OUTPUT_MODE_PREFERRED) ||
+        app->output_width <= 0 || app->output_height <= 0)
+    {
+        app->output_width = width;
+        app->output_height = height;
+    }
+}
+
+static void output_handle_done(void *data, struct wl_output *wl_output)
+{
+    LV_UNUSED(data);
+    LV_UNUSED(wl_output);
+}
+
+static void output_handle_scale(void *data, struct wl_output *wl_output, int32_t factor)
+{
+    LV_UNUSED(data);
+    LV_UNUSED(wl_output);
+    LV_UNUSED(factor);
+}
+
+static const struct wl_output_listener output_listener = {
+    .geometry = output_handle_geometry,
+    .mode = output_handle_mode,
+    .done = output_handle_done,
+    .scale = output_handle_scale,
+};
+
 #if LV_WAYLAND_WL_SHELL
 static void wl_shell_handle_ping(void *data, struct wl_shell_surface *shell_surface, uint32_t serial)
 {
@@ -1083,7 +1149,10 @@ static const struct wl_shell_surface_listener shell_surface_listener = {
 #if LV_WAYLAND_XDG_SHELL
 static void xdg_surface_handle_configure(void *data, struct xdg_surface *xdg_surface, uint32_t serial)
 {
-    return xdg_surface_ack_configure(xdg_surface, serial);
+    struct window *window = (struct window *)data;
+
+    xdg_surface_ack_configure(xdg_surface, serial);
+    window->configured = true;
 }
 
 static const struct xdg_surface_listener xdg_surface_listener = {
@@ -1161,6 +1230,12 @@ static void handle_global(void *data, struct wl_registry *registry,
         app->wl_seat = wl_registry_bind(app->registry, name, &wl_seat_interface, 1);
         wl_seat_add_listener(app->wl_seat, &seat_listener, app);
     }
+    else if ((strcmp(interface, wl_output_interface.name) == 0) && !app->wl_output)
+    {
+        uint32_t supported_version = (version > 2U) ? 2U : version;
+        app->wl_output = wl_registry_bind(app->registry, name, &wl_output_interface, supported_version);
+        wl_output_add_listener(app->wl_output, &output_listener, app);
+    }
 #if LV_WAYLAND_WL_SHELL
     else if (strcmp(interface, wl_shell_interface.name) == 0)
     {
@@ -1170,7 +1245,8 @@ static void handle_global(void *data, struct wl_registry *registry,
 #if LV_WAYLAND_XDG_SHELL
     else if (strcmp(interface, xdg_wm_base_interface.name) == 0)
     {
-        app->xdg_wm = wl_registry_bind(app->registry, name, &xdg_wm_base_interface, version);
+        uint32_t supported_version = (version > 3U) ? 3U : version;
+        app->xdg_wm = wl_registry_bind(app->registry, name, &xdg_wm_base_interface, supported_version);
         xdg_wm_base_add_listener(app->xdg_wm, &xdg_wm_base_listener, app);
     }
 #endif
@@ -1196,26 +1272,40 @@ static const struct wl_buffer_listener wl_buffer_listener = {
     .release = handle_wl_buffer_release,
 };
 
-static bool initialize_allocator(struct buffer_allocator *allocator, const char *dir)
+static int create_shm_backing_fd(const char *dir)
 {
+    int fd = -1;
+
+#ifdef SYS_memfd_create
+    fd = syscall(SYS_memfd_create, "lvgl-wayland", MFD_CLOEXEC);
+    if (fd >= 0)
+    {
+        return fd;
+    }
+#endif
+
     static const char template[] = "/lvgl-wayland-XXXXXX";
     char *name;
-
-    // Create file for shared memory allocation
     name = lv_mem_alloc(strlen(dir) + sizeof(template));
     LV_ASSERT_MSG(name, "cannot allocate memory for name");
     if (!name)
     {
-        return false;
+        return -1;
     }
 
     strcpy(name, dir);
     strcat(name, template);
 
-    allocator->shm_mem_fd = mkstemp(name);
-
+    fd = mkstemp(name);
     unlink(name);
     lv_mem_free(name);
+
+    return fd;
+}
+
+static bool initialize_allocator(struct buffer_allocator *allocator, const char *dir)
+{
+    allocator->shm_mem_fd = create_shm_backing_fd(dir);
 
     LV_ASSERT_MSG((allocator->shm_mem_fd >= 0), "cannot create tmpfile");
     if (allocator->shm_mem_fd < 0)
@@ -1768,6 +1858,12 @@ static struct window *create_window(struct application *app, int width, int heig
         xdg_toplevel_add_listener(window->xdg_toplevel, &xdg_toplevel_listener, window);
         xdg_toplevel_set_title(window->xdg_toplevel, title);
         xdg_toplevel_set_app_id(window->xdg_toplevel, title);
+
+        wl_surface_commit(window->body->surface);
+        while (!window->configured)
+        {
+            wl_display_roundtrip(app->display);
+        }
     }
 #endif
 #if LV_WAYLAND_WL_SHELL
@@ -2200,6 +2296,11 @@ void lv_wayland_deinit(void)
         wl_shm_destroy(application.shm);
     }
 
+    if (application.wl_output)
+    {
+        wl_output_destroy(application.wl_output);
+    }
+
 #if LV_WAYLAND_XDG_SHELL
     if (application.xdg_wm)
     {
@@ -2234,6 +2335,23 @@ void lv_wayland_deinit(void)
     wl_display_disconnect(application.display);
 
     _lv_ll_clear(&application.window_ll);
+}
+
+bool lv_wayland_get_output_size(lv_coord_t *hor_res, lv_coord_t *ver_res)
+{
+    if ((hor_res == NULL) || (ver_res == NULL))
+    {
+        return false;
+    }
+
+    if ((application.output_width <= 0) || (application.output_height <= 0))
+    {
+        return false;
+    }
+
+    *hor_res = application.output_width;
+    *ver_res = application.output_height;
+    return true;
 }
 
 /**
